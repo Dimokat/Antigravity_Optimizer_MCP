@@ -1,0 +1,4 @@
+fastmcp>=0.1.0
+qdrant-client>=1.7.0
+fastembed>=0.2.0
+rich>=13.0.0
