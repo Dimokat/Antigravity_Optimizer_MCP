@@ -1,17 +1,12 @@
 import sys
 import os
+import json
 import logging
 import ast
 import asyncio
 import re
 import difflib
 import subprocess
-
-# --- 1. THE PROTOCOL SHIELD ---
-# Redirect stdout to stderr immediately. This prevents library banners
-# and progress bars from corrupting the JSON-RPC pipe the IDE uses.
-_original_stdout = sys.stdout
-sys.stdout = sys.stderr
 
 # Disable library noise and progress bars
 os.environ["FASTMCP_LOG_LEVEL"] = "ERROR"
@@ -46,7 +41,7 @@ def _get_project_root(path: str) -> str:
 
 
 def _get_git_info(project_root: str) -> dict:
-    """Extracts git branch, commit hash, and date."""
+    """Extracts git branch and current commit hash."""
 
     def run_git(args):
         try:
@@ -73,11 +68,13 @@ def _get_git_info(project_root: str) -> dict:
 
 
 def _get_collection_name(git_info: dict) -> str:
-    """Creates a valid Qdrant collection name based on git info."""
+    """
+    Creates a Qdrant collection name scoped to the branch only.
+    One persistent collection per branch — commits update it incrementally
+    rather than creating a new collection each time.
+    """
     branch = re.sub(r"[^a-zA-Z0-9]", "_", git_info["branch"])
-    date = git_info["date"].replace("-", "_")
-    commit = git_info["commit"][:7] if git_info["commit"] != "unknown_commit" else "idx"
-    return f"{branch}_{date}_{commit}"
+    return f"branch_{branch}"
 
 
 def _get_qdrant_client(project_root: str) -> QdrantClient:
@@ -97,15 +94,100 @@ def _get_qdrant_client(project_root: str) -> QdrantClient:
     return client
 
 
+# --- Index state helpers -------------------------------------------------
+
+
+def _get_state_path(project_root: str) -> str:
+    """Returns the path to the JSON file that tracks last-indexed commits."""
+    base_name = os.path.basename(project_root) or "Project"
+    parent_dir = os.path.dirname(project_root)
+    return os.path.join(
+        parent_dir, f"{base_name}_Optimizer_MCP_data", "index_state.json"
+    )
+
+
+def _load_index_state(project_root: str) -> dict:
+    """Loads the index state dict, keyed by collection name."""
+    state_path = _get_state_path(project_root)
+    if os.path.exists(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_index_state(project_root: str, state: dict) -> None:
+    """Persists the index state dict."""
+    state_path = _get_state_path(project_root)
+    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+# --- Git diff helpers ----------------------------------------------------
+
+
+def _get_changed_files(
+    project_root: str, from_commit: str, to_commit: str
+) -> tuple[list[str], list[str]]:
+    """
+    Returns (modified_or_added_paths, deleted_paths) between two commits.
+    Paths are absolute.  Renames appear as (deleted old path, added new path).
+    """
+    try:
+        res = subprocess.run(
+            ["git", "diff", "--name-status", from_commit, to_commit],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        modified: list[str] = []
+        deleted: list[str] = []
+        for line in res.stdout.strip().splitlines():
+            if not line:
+                continue
+            parts = line.split("\t")
+            status = parts[0][0]  # A, M, D, R, C, …
+            if status == "D":
+                deleted.append(os.path.join(project_root, parts[1]))
+            elif status == "R":
+                # Rename: old path deleted, new path added
+                deleted.append(os.path.join(project_root, parts[1]))
+                modified.append(os.path.join(project_root, parts[2]))
+            else:
+                modified.append(os.path.join(project_root, parts[-1]))
+        return modified, deleted
+    except Exception:
+        return [], []
+
+
+def _get_all_repo_files(project_root: str, commit: str) -> list[str]:
+    """Lists all tracked files at a given commit. Used for initial full index."""
+    try:
+        res = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", commit],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [
+            os.path.join(project_root, p) for p in res.stdout.strip().splitlines() if p
+        ]
+    except Exception:
+        return []
+
+
+# -------------------------------------------------------------------------
+
+
 def get_model():
     """
     Lazy-loads the heavy 100MB+ embedding model only when a RAG tool is called.
     This prevents the IDE from timing out during the initial handshake.
-
-    Collection creation is intentionally left to q_client.add() — it uses
-    fastembed internally and auto-creates the collection with the correct
-    named-vector schema (fast-bge-small-en). Manual creation with a plain
-    size/distance config would conflict with that named schema.
     """
     global _embed_model
     if _embed_model is None:
@@ -118,8 +200,7 @@ def get_model():
 def prune_context(text: str, max_chars: int = 5000) -> str:
     """
     Keeps tool output within the LLM's context window limits.
-    For long content, preserves both the head and tail since both
-    are typically more useful than the middle (e.g., for log files).
+    Preserves both head and tail (ideal for log files).
     """
     if len(text) <= max_chars:
         return text
@@ -146,6 +227,8 @@ INDEXABLE_EXTS = (
     ".jsx",
     ".css",
     ".html",
+    ".sql",
+    ".prisma",
 )
 SKIP_DIRS = {
     ".venv",
@@ -213,7 +296,7 @@ def _check_ts_js_style(content: str) -> list[str]:
 
 
 def _delete_existing_doc(q_client: QdrantClient, collection_name: str, file_path: str):
-    """Remove any previously indexed vectors for a given file path to avoid duplicates."""
+    """Remove any previously indexed vectors for a given file path."""
     try:
         from qdrant_client.models import Filter, FieldCondition, MatchValue
 
@@ -225,6 +308,61 @@ def _delete_existing_doc(q_client: QdrantClient, collection_name: str, file_path
         )
     except Exception:
         pass
+
+
+def _index_file(
+    q_client: QdrantClient,
+    collection_name: str,
+    file_path: str,
+    summary: str | None = None,
+) -> str | None:
+    """
+    Indexes a single file.  Returns an error string on failure, None on success.
+    Skips files that are not indexable or exceed the size limit.
+    """
+    if not any(file_path.endswith(ext) for ext in INDEXABLE_EXTS):
+        return None
+    if not os.path.isfile(file_path):
+        return None
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception as e:
+        return f"{file_path}: {e}"
+
+    if len(content) > MAX_FILE_CHARS:
+        return f"{file_path}: exceeds {MAX_FILE_CHARS:,} char limit — skipped"
+
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext in PYTHON_EXTS:
+        try:
+            tree = ast.parse(content)
+            functions_found = [
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+        except SyntaxError:
+            functions_found = []
+    elif ext in TS_JS_EXTS:
+        functions_found = _extract_ts_js_functions(content)
+    else:
+        functions_found = []
+
+    doc = (
+        f"File: {file_path}\n"
+        f"Functions: {', '.join(functions_found)}\n"
+        + (f"Summary: {summary}\n" if summary else "")
+        + f"Code:\n{content}"
+    )
+
+    _delete_existing_doc(q_client, collection_name, file_path)
+    q_client.add(
+        collection_name=collection_name,
+        documents=[doc],
+        metadata=[{"path": file_path}],
+    )
+    return None
 
 
 # --- 3. THE COMPLETE TOOLSET ---
@@ -251,41 +389,34 @@ async def document_and_index_code(file_path: str, documentation_summary: str):
         collection_name = _get_collection_name(git_info)
         q_client = _get_qdrant_client(project_root)
 
-        with open(file_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        if len(content) > MAX_FILE_CHARS:
-            return (
-                f"⚠️ {file_path} is too large ({len(content):,} chars). "
-                f"Split it into smaller modules or use index_local_directory."
-            )
-
-        ext = os.path.splitext(file_path)[1].lower()
-        if ext in PYTHON_EXTS:
-            tree = ast.parse(content)
-            functions_found = [
-                node.name
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            ]
-        elif ext in TS_JS_EXTS:
-            functions_found = _extract_ts_js_functions(content)
-        else:
-            functions_found = []
-
         get_model()
 
         async with _index_lock:
-            _delete_existing_doc(q_client, collection_name, file_path)
-            q_client.add(
-                collection_name=collection_name,
-                documents=[
-                    f"File: {file_path}\nFunctions: {', '.join(functions_found)}\nSummary: {documentation_summary}\nCode:\n{content}"
-                ],
-                metadata=[{"path": file_path}],
+            error = _index_file(
+                q_client, collection_name, file_path, documentation_summary
             )
 
-        return f"✅ Indexed {len(functions_found)} functions from {file_path} to {collection_name}."
+        if error:
+            return f"⚠️ {error}"
+
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in PYTHON_EXTS:
+            with open(file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            tree = ast.parse(content)
+            fn_count = sum(
+                1
+                for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
+        elif ext in TS_JS_EXTS:
+            with open(file_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            fn_count = len(_extract_ts_js_functions(content))
+        else:
+            fn_count = 0
+
+        return f"✅ Indexed {fn_count} functions from {file_path} into collection '{collection_name}'."
     except Exception as e:
         return f"Indexing failed: {str(e)}"
 
@@ -294,9 +425,9 @@ async def document_and_index_code(file_path: str, documentation_summary: str):
 async def check_agentic_style(file_path: str):
     """
     Analyzes a source file for agent-compatibility issues:
-      1. Missing type hints / TypeScript annotations (agents need these to parse inputs)
-      2. Missing docstrings / JSDoc comments (agents use these as tool descriptions)
-      3. Blocking I/O inside sync functions (causes IDE hangs)
+      1. Missing type hints / TypeScript annotations
+      2. Missing docstrings / JSDoc comments
+      3. Blocking I/O inside sync functions
 
     Supports Python, TypeScript, and JavaScript files.
 
@@ -355,7 +486,6 @@ async def check_agentic_style(file_path: str):
 async def analyze_project_health(path: str = "."):
     """
     Walks the project directory and summarizes file counts by type.
-    Useful for understanding the scope of a codebase before optimization.
 
     Args:
         path: Root directory to scan. Defaults to the current working directory.
@@ -384,9 +514,14 @@ async def analyze_project_health(path: str = "."):
 @mcp.tool()
 async def index_local_directory(directory_path: str):
     """
-    Recursively scans a folder and indexes all supported files into the
-    persistent local RAG knowledge base. Previously indexed files are
-    replaced, not duplicated.
+    Incrementally indexes a folder into the persistent local RAG knowledge base.
+
+    Strategy:
+    - First run on a branch → full scan of all tracked files.
+    - Subsequent runs → uses `git diff` to find only added/modified/deleted files
+      since the last indexed commit, and patches the index accordingly.
+    - Files deleted from git are removed from the index.
+    - Files that haven't changed are left untouched (fast).
 
     Args:
         directory_path: Absolute or relative path to the folder to index.
@@ -396,47 +531,118 @@ async def index_local_directory(directory_path: str):
 
     project_root = _get_project_root(directory_path)
     git_info = _get_git_info(project_root)
+    current_commit = git_info["commit"]
     collection_name = _get_collection_name(git_info)
     q_client = _get_qdrant_client(project_root)
 
     get_model()
-    count = 0
-    skipped_too_large = 0
+
+    state = _load_index_state(project_root)
+    last_indexed_commit = state.get(collection_name)
+
+    existing_collections = [c.name for c in q_client.get_collections().collections]
+    collection_exists = collection_name in existing_collections
+
+    # ------------------------------------------------------------------ #
+    # Decide: full index vs incremental patch                              #
+    # ------------------------------------------------------------------ #
+    if not collection_exists or not last_indexed_commit:
+        mode = "full"
+    elif last_indexed_commit == current_commit:
+        return (
+            f"✅ Index is already up-to-date.\n"
+            f"Branch: {git_info['branch']}  Commit: {current_commit[:7]}\n"
+            f"Collection: {collection_name}"
+        )
+    else:
+        mode = "incremental"
+
+    count_added = 0
+    count_deleted = 0
+    count_skipped_large = 0
     errors: list[str] = []
 
     async with _index_lock:
-        for root, dirs, files in os.walk(directory_path):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-            for file in files:
-                if file.endswith(INDEXABLE_EXTS):
-                    path = os.path.join(root, file)
-                    try:
-                        with open(path, "r", encoding="utf-8") as f:
-                            content = f.read()
-                        if len(content) > MAX_FILE_CHARS:
-                            skipped_too_large += 1
-                            continue
-                        _delete_existing_doc(q_client, collection_name, path)
-                        q_client.add(
-                            collection_name=collection_name,
-                            documents=[content],
-                            metadata=[{"path": path}],
-                        )
-                        count += 1
-                    except Exception as e:
-                        errors.append(f"{path}: {e}")
+        if mode == "full":
+            # ---------------------------------------------------------- #
+            # Full index: walk the directory                               #
+            # ---------------------------------------------------------- #
+            for root, dirs, files in os.walk(directory_path):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                for file in files:
+                    if not file.endswith(INDEXABLE_EXTS):
                         continue
+                    file_path = os.path.join(root, file)
+                    err = _index_file(q_client, collection_name, file_path)
+                    if err:
+                        if "exceeds" in err:
+                            count_skipped_large += 1
+                        else:
+                            errors.append(err)
+                    else:
+                        count_added += 1
 
-    parts = [f"✅ Indexing complete. Added {count} files to `{collection_name}`."]
-    if skipped_too_large:
+        else:
+            # ---------------------------------------------------------- #
+            # Incremental patch: only touch what git says changed          #
+            # ---------------------------------------------------------- #
+            modified_files, deleted_files = _get_changed_files(
+                project_root, last_indexed_commit, current_commit
+            )
+
+            # Remove deleted files from the index
+            for file_path in deleted_files:
+                try:
+                    _delete_existing_doc(q_client, collection_name, file_path)
+                    count_deleted += 1
+                except Exception as e:
+                    errors.append(f"{file_path}: {e}")
+
+            # Re-index modified/added files that live inside directory_path
+            for file_path in modified_files:
+                # Only index files within the requested directory
+                if not file_path.startswith(os.path.abspath(directory_path)):
+                    continue
+                if not file_path.endswith(INDEXABLE_EXTS):
+                    continue
+                if not os.path.isfile(file_path):
+                    continue
+                err = _index_file(q_client, collection_name, file_path)
+                if err:
+                    if "exceeds" in err:
+                        count_skipped_large += 1
+                    else:
+                        errors.append(err)
+                else:
+                    count_added += 1
+
+    # Persist the new indexed commit
+    state[collection_name] = current_commit
+    _save_index_state(project_root, state)
+
+    if mode == "full":
+        parts = [
+            f"✅ Full index complete — {count_added} files added to `{collection_name}`.\n"
+            f"Branch: {git_info['branch']}  Commit: {current_commit[:7]}"
+        ]
+    else:
+        parts = [
+            f"⚡ Incremental update complete.\n"
+            f"Branch: {git_info['branch']}\n"
+            f"From: {last_indexed_commit[:7]} → {current_commit[:7]}\n"
+            f"  {count_added} file(s) re-indexed,  {count_deleted} file(s) removed from index."
+        ]
+
+    if count_skipped_large:
         parts.append(
-            f"⚠️ {skipped_too_large} file(s) skipped — exceeded {MAX_FILE_CHARS:,} char limit."
+            f"⚠️ {count_skipped_large} file(s) skipped — exceeded {MAX_FILE_CHARS:,} char limit."
         )
     if errors:
         sample = "\n  ".join(errors[:5])
         parts.append(f"❌ {len(errors)} file(s) failed:\n  {sample}")
         if len(errors) > 5:
-            parts.append(f"  ... and {len(errors) - 5} more.")
+            parts.append(f"  … and {len(errors) - 5} more.")
+
     return "\n".join(parts)
 
 
@@ -446,12 +652,12 @@ async def query_local_knowledge(
 ):
     """
     Searches the local RAG knowledge base for code or documentation
-    relevant to a query. Returns the most semantically similar snippets.
+    relevant to a query.
 
     Args:
         query: Natural-language description of what you're looking for.
         path: Path to resolve the project context. Defaults to current directory.
-        collection_name: Optional explicit index/commit to query. If None, uses current commit index.
+        collection_name: Optional explicit collection to query. Defaults to current branch.
         limit: Number of results to return (default 3).
     """
     get_model()
@@ -465,7 +671,10 @@ async def query_local_knowledge(
     try:
         existing = [c.name for c in q_client.get_collections().collections]
         if collection_name not in existing:
-            return f"⚠️ Collection '{collection_name}' not found. Either index the current commit, or pass a valid `collection_name` from list_available_indexes."
+            return (
+                f"⚠️ Collection '{collection_name}' not found. "
+                f"Run index_local_directory first, or pass a valid collection_name from list_available_indexes."
+            )
 
         results = q_client.query(
             collection_name=collection_name, query_text=query, limit=limit
@@ -498,8 +707,6 @@ async def index_project_docs(folder_path: str):
 async def read_large_log(file_path: str):
     """
     Reads a log file with automatic head+tail pruning to prevent token overflow.
-    Both the beginning and end of the log are preserved, which is ideal for
-    capturing startup context and the most recent error output.
 
     Args:
         file_path: Absolute or relative path to the log file.
@@ -518,7 +725,6 @@ async def get_function_source(file_path: str, function_name: str):
     """
     Extracts and returns the full source code of a single named function or
     class method. Supports Python (via AST) and TypeScript/JavaScript (via regex).
-    Ideal for read→analyze→fix agent loops without loading the whole file.
 
     Args:
         file_path: Absolute or relative path to the source file.
@@ -585,9 +791,6 @@ async def get_function_source(file_path: str, function_name: str):
 async def git_diff_summary(path: str = "."):
     """
     Returns a summary of all uncommitted changes in the git repository.
-    Includes both staged and unstaged modifications. Useful for giving
-    the agent context on what's currently in-flight before a code review
-    or commit.
 
     Args:
         path: Root directory of the git repository. Defaults to current directory.
@@ -642,9 +845,7 @@ async def git_diff_summary(path: str = "."):
 @mcp.tool()
 async def find_todos_and_fixmes(path: str = "."):
     """
-    Recursively scans the project for TODO, FIXME, HACK, XXX, and NOTE
-    comments across all code files. Returns a grouped list with file paths
-    and line numbers so the agent can prioritize technical debt.
+    Recursively scans the project for TODO, FIXME, HACK, XXX, and NOTE comments.
 
     Args:
         path: Root directory to scan. Defaults to current directory.
@@ -690,9 +891,7 @@ async def find_todos_and_fixmes(path: str = "."):
 @mcp.tool()
 async def compare_files(path_a: str, path_b: str):
     """
-    Produces a unified diff between two files. Useful for reviewing
-    before/after changes when the agent is iterating on a refactor,
-    or comparing two versions of a module.
+    Produces a unified diff between two files.
 
     Args:
         path_a: Absolute or relative path to the original (before) file.
@@ -721,9 +920,9 @@ async def compare_files(path_a: str, path_b: str):
 @mcp.tool()
 async def reset_index(path: str = "."):
     """
-    Deletes and recreates the local RAG collection for this project, wiping all indexed data.
-    Use this when the vector schema is stale (e.g., after upgrading fastembed
-    or qdrant-client) or to start fresh.
+    Deletes and recreates the local RAG collection for this project, wiping all
+    indexed data and the saved commit state.  Use this when the vector schema is
+    stale (e.g., after upgrading fastembed or qdrant-client) or to start fresh.
     """
     global _embed_model
     project_root = _get_project_root(path)
@@ -737,6 +936,11 @@ async def reset_index(path: str = "."):
         for c_name in existing:
             q_client.delete_collection(c_name)
 
+        # Wipe the state file so the next index is treated as a fresh full run
+        state_path = _get_state_path(project_root)
+        if os.path.exists(state_path):
+            os.remove(state_path)
+
         _embed_model = None
         return f"✅ All {len(existing)} indexes wiped for project {os.path.basename(project_root)}."
     except Exception as e:
@@ -747,21 +951,54 @@ async def reset_index(path: str = "."):
 async def get_index_status(path: str = "."):
     """
     Checks the indexing status of the project at the given path.
-    Returns the current git branch, commit hash, and whether an index exists
-    for the current commit in the database.
+
+    Reports:
+    - Current branch and HEAD commit
+    - Last indexed commit (if any)
+    - How many commits behind the index is (if stale)
     """
     project_root = _get_project_root(path)
     git_info = _get_git_info(project_root)
     collection_name = _get_collection_name(git_info)
+    current_commit = git_info["commit"]
 
     try:
         q_client = _get_qdrant_client(project_root)
         existing = [c.name for c in q_client.get_collections().collections]
+        state = _load_index_state(project_root)
+        last_indexed = state.get(collection_name)
 
-        if collection_name in existing:
-            return f"✅ Index exists for current commit.\\nBranch: {git_info['branch']}\\nCommit: {git_info['commit']}\\nCollection: {collection_name}"
+        lines = [
+            f"Branch:      {git_info['branch']}",
+            f"HEAD commit: {current_commit[:7]}  ({git_info['date']})",
+            f"Collection:  {collection_name}",
+        ]
+
+        if collection_name not in existing or not last_indexed:
+            lines.append("Status:      ⚠️  Not indexed yet — run index_local_directory.")
+        elif last_indexed == current_commit:
+            lines.append("Status:      ✅ Up-to-date")
         else:
-            return f"⚠️ No index found for current commit.\\nBranch: {git_info['branch']}\\nCommit: {git_info['commit']}\\nMissing Collection: {collection_name}\\n\\nAsk the user if they would like to index the current branch/commit."
+            # Count how many commits are between last_indexed and HEAD
+            try:
+                res = subprocess.run(
+                    ["git", "rev-list", "--count", f"{last_indexed}..{current_commit}"],
+                    cwd=project_root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                behind = int(res.stdout.strip())
+            except Exception:
+                behind = "?"
+
+            lines.append(
+                f"Status:      ⚡ Stale — index is {behind} commit(s) behind HEAD "
+                f"(last indexed: {last_indexed[:7]})\n"
+                f"             Run index_local_directory to apply an incremental update."
+            )
+
+        return "\n".join(lines)
     except Exception as e:
         return f"Error checking index status: {str(e)}"
 
@@ -769,7 +1006,8 @@ async def get_index_status(path: str = "."):
 @mcp.tool()
 async def list_available_indexes(path: str = "."):
     """
-    Lists all available git branch/commit indices stored for the given project.
+    Lists all available branch indexes stored for the given project,
+    along with their last indexed commit.
     """
     project_root = _get_project_root(path)
     try:
@@ -779,11 +1017,18 @@ async def list_available_indexes(path: str = "."):
         if not existing:
             return "No indexes found for this project."
 
-        return "Available Indexes:\\n" + "\\n".join(f"- {name}" for name in existing)
+        state = _load_index_state(project_root)
+        lines = ["Available indexes:"]
+        for name in existing:
+            commit = state.get(name, "unknown")
+            lines.append(
+                f"  - {name}  (last indexed commit: {commit[:7] if len(commit) > 7 else commit})"
+            )
+
+        return "\n".join(lines)
     except Exception as e:
         return f"Error listing indexes: {str(e)}"
 
 
 if __name__ == "__main__":
-    sys.stdout = _original_stdout
     mcp.run()
